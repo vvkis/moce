@@ -45,25 +45,39 @@ func New() *Tool { return &Tool{} }
 
 // Options are the shared conversion settings.
 type Options struct {
-	OutputFormat     string  `json:"outputFormat"`
-	ChapterPattern   string  `json:"chapterPattern"`
-	VolumePattern    string  `json:"volumePattern"`
-	VolumePageStyle  string  `json:"volumePageStyle"`
-	InlineTOC        bool    `json:"inlineToc"`
-	IncludeCoverInTOC bool   `json:"includeCoverInToc"`
-	MergeBrokenLines bool    `json:"mergeBrokenLines"`
-	DropEmptyLines   bool    `json:"dropEmptyLines"`
-	BaseFontSize     int     `json:"baseFontSize"`
-	LineHeight       float64 `json:"lineHeight"`
-	MarginPercent    float64 `json:"marginPercent"`
-	ParagraphEm      float64 `json:"paragraphEm"`
-	IndentEm         float64 `json:"indentEm"`
-	FallbackRunes    int     `json:"fallbackRunes"`
-	RemoveDupCover   bool    `json:"removeDupCover"`
+	ImportMode        string  `json:"importMode"`
+	CleanAds          bool    `json:"cleanAds"`
+	CleanLinks        bool    `json:"cleanLinks"`
+	CleanGroups       bool    `json:"cleanGroups"`
+	CleanMeta         bool    `json:"cleanMeta"`
+	CleanSpaces       bool    `json:"cleanSpaces"`
+	Punct             string  `json:"punct"`
+	Find              string  `json:"find"`
+	Replace           string  `json:"replace"`
+	OutputFormat      string  `json:"outputFormat"`
+	ChapterPattern    string  `json:"chapterPattern"`
+	VolumePattern     string  `json:"volumePattern"`
+	VolumePageStyle   string  `json:"volumePageStyle"`
+	InlineTOC         bool    `json:"inlineToc"`
+	IncludeCoverInTOC bool    `json:"includeCoverInToc"`
+	MergeBrokenLines  bool    `json:"mergeBrokenLines"`
+	DropEmptyLines    bool    `json:"dropEmptyLines"`
+	BaseFontSize      int     `json:"baseFontSize"`
+	MinLineHeight     float64 `json:"minLineHeight"`
+	ParagraphMode     string  `json:"paragraphMode,omitempty"`
+	LineHeight        float64 `json:"lineHeight"`
+	MarginPercent     float64 `json:"marginPercent"`
+	ParagraphEm       float64 `json:"paragraphEm"`
+	IndentEm          float64 `json:"indentEm"`
+	FallbackRunes     int     `json:"fallbackRunes"`
+	RemoveDupCover    bool    `json:"removeDupCover"`
 }
 
 // ProbeResult is the chapter preview.
 type ProbeResult struct {
+	Native       bool             `json:"native"`
+	SourceKey    string           `json:"sourceKey"`
+	Changes      int              `json:"changes"`
 	Title        string           `json:"title"`
 	Author       string           `json:"author"`
 	Encoding     string           `json:"encoding"`
@@ -98,6 +112,8 @@ type ConvertResult struct {
 }
 
 type fileIn struct {
+	PreviewIndex  int             `json:"previewIndex"`
+	SourceKey     string          `json:"sourceKey"`
 	Name          string          `json:"name"`
 	Path          string          `json:"path"`
 	DataBase64    string          `json:"dataBase64"`
@@ -156,16 +172,24 @@ func (t *Tool) Meta() toolhost.Meta {
 					{Value: "skip", Label: "不单独成页（目录直跳该卷首章）"},
 				},
 			},
+			{Key: "importMode", Label: "电子书分章方式", Type: "select", Default: "auto", Options: []toolhost.Option{{Value: "auto", Label: "智能识别"}, {Value: "original", Label: "保留原书目录"}, {Value: "split", Label: "完全重新分章"}}, Help: "TXT 总是按文本分章。智能识别优先使用原目录，修改正则后按文本重分。重新分章只保留纯文本。"},
 			{Key: "chapterPattern", Label: "章节正则", Type: "textarea", Default: chapters.DefaultChapterPattern, Help: "匹配一行的开头，使用 RE2 语法。默认识别「第1章」「第一章」「序章」「楔子」「番外」「尾声」「后记」。"},
 			{Key: "volumePattern", Label: "分卷正则", Type: "textarea", Default: chapters.DefaultVolumePattern, Help: "识别「第一卷」「第一部」。同一本书里还有章节时，会做成二级目录。"},
 			{Key: "inlineToc", Label: "生成书内目录页", Type: "bool", Default: true, Help: "在封面之后插入可点击的书内目录页（不影响系统目录树）。"},
 			{Key: "includeCoverInToc", Label: "目录中包含「封面」项", Type: "bool", Default: false, Help: "勾选后会在阅读器目录树最前面加上「封面」入口；默认不显示，封面页与书架封图不受影响。"},
 			{Key: "mergeBrokenLines", Label: "合并断行", Type: "bool", Default: true, Help: "把被折断的句子接回同一段。行首缩进或空行表示新的一段。"},
-			{Key: "dropEmptyLines", Label: "去掉空行", Type: "bool", Default: true, Help: "空行不写进正文。"},
+			{Key: "dropEmptyLines", Label: "去掉空行", Type: "bool", Default: true, Help: "取消勾选可保留 TXT 正文段落之间的空行。"},
 			{Key: "baseFontSize", Label: "正文字号（点）", Type: "number", Default: 0, Min: num(0), Max: num(36), Step: num(1), Help: "0 表示跟随阅读器。填了则按 12 点为基准写成 em，不用 px，阅读器仍可调字号。"},
-			{Key: "lineHeight", Label: "行距", Type: "number", Default: 0, Min: num(0), Max: num(3), Step: num(0.05), Help: "默认 0（与 Calibre 一致，不写死行距，交给 Kindle 原生排版并可实时调行间距）。填正数则写入对应倍数。"},
-			{Key: "marginPercent", Label: "页边距（%）", Type: "number", Default: 0, Min: num(0), Max: num(30), Step: num(0.5), Help: "默认 0（与 Calibre 一致，交给 Kindle 原生页边距调节，不双重留白）。填正数则写入百分比边距。"},
-			{Key: "paragraphEm", Label: "段间距（em）", Type: "number", Default: 1, Min: num(0), Max: num(3), Step: num(0.05), Help: "段落上下间距，默认 1em（与 Calibre 一致，同段紧密、段间分明）。填 0 则不写。"},
+			{Key: "minLineHeight", Label: "最小行高（%）", Type: "number", Default: epub.DefaultMinLineHeight, Min: num(0), Max: num(300), Step: num(5), Help: "导出时默认至少 120%，即字号的 1.2 倍。填 0 关闭下限。"},
+			{Key: "lineHeight", Label: "行距（倍）", Type: "number", Default: 0, Min: num(0), Max: num(3), Step: num(0.05), Help: "行距与最小行高取较大值，两项均为 0 时由阅读器决定。"},
+			{Key: "marginPercent", Label: "页边距（%）", Type: "number", Default: 0, Min: num(0), Max: num(30), Step: num(0.5), Help: "填 0 由阅读器调节，填正数按百分比设置。"},
+			{Key: "paragraphMode", Label: "段间距", Type: "select", Default: "reader", Options: []toolhost.Option{
+				{Value: "reader", Label: "跟随阅读器"},
+				{Value: "compact", Label: "紧凑（0）"},
+				{Value: "calibre", Label: "Calibre TXT（1em）"},
+				{Value: "custom", Label: "自定义"},
+			}},
+			{Key: "paragraphEm", Label: "自定义段间距（em）", Type: "number", Default: 0.25, Min: num(0), Max: num(3), Step: num(0.05), Help: "例如 0.25 表示段落上下各留四分之一个字的距离。"},
 			{Key: "indentEm", Label: "首行缩进（em）", Type: "number", Default: 2, Min: num(0), Max: num(8), Step: num(0.5), Help: "段落首行缩进，默认 2em。填 0 则不缩进。"},
 			{Key: "fallbackRunes", Label: "无章节时分段字数", Type: "number", Default: 8000, Min: num(1000), Max: num(200000), Step: num(500), Help: "一本 TXT 里找不到章节时，按这个长度切开。"},
 			{Key: "removeDupCover", Label: "去掉重复封面", Type: "bool", Default: true, Help: "正文开头如果只是书名和作者，就不再单独成章。"},
@@ -187,6 +211,8 @@ func (t *Tool) Meta() toolhost.Meta {
 // Call handles probe, convert, and 刮搜.
 func (t *Tool) Call(action string, payload json.RawMessage) (any, error) {
 	switch action {
+	case "loadWorkspace", "saveWorkspace":
+		return workspace(action, payload)
 	case "scrape", "scrapeCover", "scrapeKeep", "scrapeCancel", "scrapeSources":
 		return t.scrape(action, payload)
 	case "enqueue", "listJobs", "cancelJob", "retryJob", "clearJobs":
@@ -201,6 +227,8 @@ func (t *Tool) Call(action string, payload json.RawMessage) (any, error) {
 		}
 	}
 	switch action {
+	case "preview":
+		return t.preview(in)
 	case "probe":
 		return t.probe(in)
 	case "convert":
@@ -314,28 +342,12 @@ func (t *Tool) probe(in fileIn) (ProbeResult, error) {
 		return ProbeResult{}, err
 	}
 	text, res := doc.text, doc.enc
-	title := guessTitle(in.Name, text)
-	author := guessAuthor(in.Name, text)
-	if doc.book != nil {
-		if doc.book.Title != "" {
-			title = doc.book.Title
-		}
-		if doc.book.Author != "" {
-			author = doc.book.Author
-		}
-	}
-	body := text
-	if opt.RemoveDupCover {
-		body = stripLeadingMeta(text, title, author)
-	}
-	split, err := chapters.Split(body, splitOptions(opt, doc))
+	title, author := sourceMeta(in, doc)
+	split, err := process(in, doc, opt, false)
 	if err != nil {
 		return ProbeResult{}, err
 	}
-	if len(in.TOCEdits) > 0 {
-		split = chapters.ApplyEdits(split, in.TOCEdits)
-	}
-	warning := ""
+	warning := split.warning
 	if split.Fallback {
 		warning = fmt.Sprintf("未识别到章节标题，已按约 %d 字分段。可以改章节正则后再识别。", opt.FallbackRunes)
 	}
@@ -343,7 +355,7 @@ func (t *Tool) probe(in fileIn) (ProbeResult, error) {
 	if entries == nil {
 		entries = []chapters.Entry{}
 	}
-	out := ProbeResult{
+	out := ProbeResult{Native: split.native, SourceKey: split.key, Changes: split.changes,
 		Title:        title,
 		Author:       author,
 		Encoding:     res.Name,
@@ -424,16 +436,9 @@ func (t *Tool) convert(in fileIn) (ConvertResult, error) {
 	if err := aborted(); err != nil {
 		return ConvertResult{}, err
 	}
-	body := text
-	if opt.RemoveDupCover {
-		body = stripLeadingMeta(text, title, author)
-	}
-	split, err := chapters.Split(body, splitOptions(opt, doc))
+	split, err := process(in, doc, opt, false)
 	if err != nil {
 		return ConvertResult{}, err
-	}
-	if len(in.TOCEdits) > 0 {
-		split = chapters.ApplyEdits(split, in.TOCEdits)
 	}
 	var cover []byte
 	var coverName, coverMIME string
@@ -495,6 +500,9 @@ func (t *Tool) convert(in fileIn) (ConvertResult, error) {
 		HideCoverInTOC:  !opt.IncludeCoverInTOC,
 	}
 
+	if split.native {
+		book.Pictures = doc.book.Images
+	}
 	targetFmt := resolveOutputFormat(in.OutputFormat, opt.OutputFormat)
 	targets := []string{targetFmt}
 	if targetFmt == "both" {
@@ -517,7 +525,15 @@ func (t *Tool) convert(in fileIn) (ConvertResult, error) {
 	baseName := sanitizeFilename(title)
 	var out ConvertResult
 	out.ChapterCount = split.ChapterCount
-	for idx, kind := range targets {
+	type artifact struct {
+		data       []byte
+		ext, label string
+	}
+	var validated []artifact
+	for _, kind := range targets {
+		if err := aborted(); err != nil {
+			return ConvertResult{}, err
+		}
 		var data []byte
 		var ext, label string
 		switch kind {
@@ -532,6 +548,18 @@ func (t *Tool) convert(in fileIn) (ConvertResult, error) {
 			return ConvertResult{}, err
 		}
 		filename := baseName + ext
+		if err = verify(filename, data, split.Result); err != nil {
+			return ConvertResult{}, err
+		}
+		validated = append(validated, artifact{data, ext, label})
+	}
+	if err := aborted(); err != nil {
+		return ConvertResult{}, err
+	}
+	// Validate every format before publishing the first file of a dual export.
+	for idx, item := range validated {
+		data, ext, label := item.data, item.ext, item.label
+		filename := baseName + ext
 		var writtenPath string
 		if outDir != "" {
 			writtenPath = filepath.Join(outDir, filename)
@@ -539,9 +567,11 @@ func (t *Tool) convert(in fileIn) (ConvertResult, error) {
 				filename = baseName + "-墨册" + ext
 				writtenPath = filepath.Join(outDir, filename)
 			}
-			if err := os.WriteFile(writtenPath, data, 0o644); err != nil {
-				return ConvertResult{}, fmt.Errorf("无法写入 %s", label)
+			writtenPath, err = writeNewBook(writtenPath, data)
+			if err != nil {
+				return ConvertResult{}, fmt.Errorf("无法写入 %s：%w", label, err)
 			}
+			filename = filepath.Base(writtenPath)
 		}
 		if idx == 0 {
 			out.Filename = filename
@@ -556,6 +586,35 @@ func (t *Tool) convert(in fileIn) (ConvertResult, error) {
 		}
 	}
 	return out, nil
+}
+
+// Reserve a new name at creation time, including for two jobs with the
+// same title or an existing output that is another job's input.
+func writeNewBook(target string, data []byte) (string, error) {
+	ext := filepath.Ext(target)
+	stem := strings.TrimSuffix(target, ext)
+	for i := 1; ; i++ {
+		name := target
+		if i > 1 {
+			name = fmt.Sprintf("%s (%d)%s", stem, i, ext)
+		}
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		_, err = f.Write(data)
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			_ = os.Remove(name)
+			return "", err
+		}
+		return name, nil
+	}
 }
 
 func sameFilePath(a, b string) bool {
@@ -590,6 +649,11 @@ func normalize(o Options) (Options, error) {
 	default:
 		return o, errors.New("分卷页样式仅支持 classic、divider 或 skip")
 	}
+	switch o.ImportMode {
+	case "", "auto", "split", "original":
+	default:
+		return o, errors.New("未知分章方式")
+	}
 	if strings.TrimSpace(o.ChapterPattern) == "" {
 		o.ChapterPattern = chapters.DefaultChapterPattern
 	}
@@ -599,14 +663,29 @@ func normalize(o Options) (Options, error) {
 	if o.BaseFontSize < 0 || o.BaseFontSize > 36 {
 		return o, errors.New("正文字号填 0（跟随阅读器），或 1 到 36 点")
 	}
+	if o.MinLineHeight < 0 || o.MinLineHeight > 300 {
+		return o, errors.New("最小行高请填 0 到 300%")
+	}
 	if o.LineHeight < 0 || o.LineHeight > 3 {
 		return o, errors.New("行距填 0 表示不写，或填 0 到 3 的倍数")
 	}
 	if o.MarginPercent < 0 || o.MarginPercent > 30 {
 		return o, errors.New("页边距填 0 表示不写，或填 0 到 30%")
 	}
-	if o.ParagraphEm < 0 || o.ParagraphEm > 3 {
-		return o, errors.New("段间距填 0 表示不写，或填 0 到 3em")
+	o.LineHeight = max(o.LineHeight, o.MinLineHeight/100)
+	switch o.ParagraphMode {
+	case "reader":
+		o.ParagraphEm = epub.ReaderSpacing
+	case "compact":
+		o.ParagraphEm = 0
+	case "calibre":
+		o.ParagraphEm = 1
+	case "", "custom": // Existing queue records only store the numeric value.
+		if o.ParagraphEm < 0 || o.ParagraphEm > 3 {
+			return o, errors.New("段间距请填 0 到 3em")
+		}
+	default:
+		return o, errors.New("未知段间距选项")
 	}
 	if o.IndentEm < 0 || o.IndentEm > 8 {
 		return o, errors.New("首行缩进填 0 到 8em")
@@ -630,6 +709,8 @@ func splitOptions(opt Options, doc loadedDoc) chapters.Options {
 	var headings []chapters.Heading
 	if doc.book != nil {
 		headings = doc.book.Headings
+		// Reflow inserts synthetic blank lines to separate HTML blocks.
+		opt.DropEmptyLines = true
 	}
 	return chapters.Options{
 		ChapterPattern:   opt.ChapterPattern,
@@ -733,7 +814,7 @@ func readPayload(path, b64 string, limit int, label string) ([]byte, error) {
 	if path != "" {
 		st, err := os.Stat(path)
 		if err != nil {
-			return nil, fmt.Errorf("无法读取%s", label)
+			return nil, fmt.Errorf("无法读取%s %s，请检查原路径或重新选择", label, filepath.Base(path))
 		}
 		if st.Size() > int64(limit) {
 			return nil, fmt.Errorf("%s过大", label)
@@ -774,7 +855,7 @@ func toChapters(nodes []chapters.Node) []epub.Chapter {
 	out := make([]epub.Chapter, 0, len(nodes))
 	for _, n := range nodes {
 		out = append(out, epub.Chapter{
-			Title:      n.Title,
+			Title: n.Title, Markup: n.Markup,
 			Paragraphs: n.Paragraphs,
 			Children:   toChapters(n.Children),
 		})

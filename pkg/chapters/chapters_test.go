@@ -715,3 +715,29 @@ func TestShortVolumeWithAndWithoutFollowingChapters(t *testing.T) {
 		t.Fatalf("unfollowed short volume lost from body: %s", ch51)
 	}
 }
+
+func TestFullStopChapterAfterSectionBreak(t *testing.T) {
+	text := "第10章 夜航\n　　河面亮了。\n第11章 这里只是引用。\n\n　　第11章 缩进的正文。\n\n第11章 早安，好久不见。\n　　天亮了。\n"
+	res, err := Split(text, opts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Nodes) != 2 || res.Nodes[1].Title != "第11章 早安，好久不见。" || len(res.Nodes[0].Paragraphs) != 3 {
+		t.Fatalf("unexpected chapter breaks: %+v", res.Nodes)
+	}
+}
+
+func TestUninterruptedHierarchy(t *testing.T) {
+	r, e := Split("第一部 河上\n第一卷 上游\n第一章 纸灯\n第一节 入水\n　　灯芯还亮着。\n第二节 相逢\n　　又是一盏灯。", opts())
+	if e != nil || len(r.Entries) != 5 || r.Entries[3].Level != 4 {
+		t.Fatalf("%v %+v", e, r.Entries)
+	}
+}
+func TestCustomPatternHonorsFullStop(t *testing.T) {
+	o := opts()
+	o.ChapterPattern = "^第[0-9]+章.*"
+	r, e := Split("第1章 好久不见。\n　　他来过了。\n第2章 早安。\n　　她走了。", o)
+	if e != nil || r.ChapterCount != 2 {
+		t.Fatalf("%v %+v", e, r.Entries)
+	}
+}

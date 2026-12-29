@@ -11,12 +11,13 @@ export type TocNode = {
   edited?: boolean
 }
 
-export type AnomalyKind = "short" | "long" | null
+export type AnomalyKind = "short" | "long" | "issue" | null
 
 export const SHORT_CHAPTER_RUNES = 50
 export const LONG_CHAPTER_RUNES = 20000
 
 export function entryAnomaly(node: TocNode): AnomalyKind {
+  if (node.entry.issues?.length) return 'issue'
   // Branch containers (volumes/parts) are allowed to have 0 own runes.
   if (node.children.length > 0) return null
   const runes = node.entry.runes ?? 0
@@ -91,7 +92,20 @@ export function applyTocEdits(
     })
   }
 
+  if (!items.length && mergedCount) items.push({entry:{...entries[0], title:"正文", level:1, runes:leadingRunes, paragraphs:leadingParas},origIndex:0,edited:true})
   return { items, mergedCount }
+}
+
+export function totals(entries: ProbeEntry[], edits: Record<number,TocEdit>) {
+  const rows = applyTocEdits(entries, edits).items
+  let chapters=0, volumes=0, runes=0
+  rows.forEach(({entry},i)=>{
+    const volume = rows[i+1]?.entry.level > entry.level
+    if (volume) volumes++
+    if (!volume || entry.paragraphs) chapters++
+    runes+=entry.runes??0
+  })
+  return { chapters, volumes, runes }
 }
 
 export function groupToc(entries: ProbeEntry[], edits?: Readonly<Record<number, TocEdit>>): TocNode[] {

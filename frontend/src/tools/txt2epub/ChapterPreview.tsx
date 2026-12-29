@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import type { ProbeEntry, TocEdit } from "@/lib/types"
 import { Input } from "@/components/ui/input"
 import {
-  AlertTriangle,
+  AlertTriangle, BookOpen,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -40,6 +40,7 @@ export function ChapterPreview({
   runeCount,
   edits,
   onEdit,
+  onRead,
   onResetEdits,
 }: {
   entries: ProbeEntry[]
@@ -48,6 +49,7 @@ export function ChapterPreview({
   runeCount: number
   edits: Readonly<Record<number, TocEdit>>
   onEdit: (index: number, patch: Partial<TocEdit>) => void
+  onRead: (index:number)=>void
   onResetEdits: () => void
 }) {
   const tree = useMemo(() => groupToc(entries, edits), [entries, edits])
@@ -134,6 +136,7 @@ export function ChapterPreview({
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          <button className="inline-flex items-center gap-1 rounded-md border border-line px-2 py-1 text-ink hover:bg-paper" onClick={()=>onRead(rows.find(n=>!!n.entry.paragraphs)?.index??rows[0]?.index??0)}><BookOpen className="h-3.5 w-3.5"/>正文预览</button>
           {anomalyCount > 0 ? (
             <button
               type="button"
@@ -301,10 +304,10 @@ export function ChapterPreview({
                       ) : anomaly ? (
                         <span
                           className="inline-flex items-center gap-0.5 rounded-full bg-warn-soft px-2 py-0.5 text-[10px] font-medium text-warn ring-1 ring-amber-200"
-                          title={anomaly === "short" ? "正文字数少于 50 字，疑似误识别标题" : "正文字数超过 2 万字，疑似漏分章"}
+                          title={node.entry.issues?.join(" · ") ?? (anomaly === "short" ? "正文字数少于 50 字，疑似误识别标题" : "正文字数超过 2 万字，疑似漏分章")}
                         >
                           <AlertTriangle className="h-2.5 w-2.5" />
-                          {anomaly === "short" ? `过短 ${formatRunes(node.entry.runes) || "0字"}` : `过长 ${formatRunes(node.entry.runes)}`}
+                          {anomaly === "issue" ? <span className="max-w-32 truncate">{node.entry.issues?.[0]}</span> : anomaly === "short" ? `过短 ${formatRunes(node.entry.runes) || "0字"}` : `过长 ${formatRunes(node.entry.runes)}`}
                         </span>
                       ) : node.entry.runes ? (
                         <span className="font-mono text-[11px] text-muted/80 group-hover:hidden">
@@ -312,6 +315,7 @@ export function ChapterPreview({
                         </span>
                       ) : null}
 
+                      <button type="button" title="阅读本章" aria-label={"阅读 "+node.entry.title} onClick={()=>onRead(node.index)} className="rounded p-1 text-muted hover:bg-paper hover:text-ink"><BookOpen className="h-3.5 w-3.5"/></button>
                       <div className="hidden items-center gap-0.5 group-hover:flex">
                         <button
                           type="button"

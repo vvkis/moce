@@ -156,7 +156,12 @@ func Write(book epub.Book) ([]byte, error) {
 	}
 
 	// Build chapter pages & TOC tree.
-	tocTree, err := buildChapterPages(book.Chapters, book.VolumePageStyle, &pages, nextAid)
+	var refs []string
+	for _, pic := range book.Pictures {
+		resources = append(resources, pic.Data)
+		refs = append(refs, `src="`+pic.Name+`"`, fmt.Sprintf(`src="kindle:embed:%s?mime=%s"`, toBase32(len(resources), 4), pic.MIME))
+	}
+	tocTree, err := buildChapterPages(book.Chapters, book.VolumePageStyle, &pages, nextAid, strings.NewReplacer(refs...))
 	if err != nil {
 		return nil, err
 	}
@@ -395,7 +400,7 @@ func countLeafChapters(chs []epub.Chapter) int {
 	return n
 }
 
-func buildChapterPages(chs []epub.Chapter, volStyle string, pages *[]pageDoc, nextAid func() string) ([]tocItem, error) {
+func buildChapterPages(chs []epub.Chapter, volStyle string, pages *[]pageDoc, nextAid func() string, pics *strings.Replacer) ([]tocItem, error) {
 	var walk func([]epub.Chapter) []tocItem
 	walk = func(list []epub.Chapter) []tocItem {
 		var items []tocItem
@@ -428,7 +433,7 @@ func buildChapterPages(chs []epub.Chapter, volStyle string, pages *[]pageDoc, ne
 				b.WriteString(`</div>`)
 				chunks = []string{b.String()}
 			} else {
-				chunks = splitChapterChunks(title, c.Paragraphs, nextAid)
+				chunks = splitChapterChunks(title, c.Paragraphs, nextAid, c.Markup, pics)
 			}
 			*pages = append(*pages, makePage(title, "", chunks, nextAid()))
 			children := walk(c.Children)
@@ -443,15 +448,19 @@ func buildChapterPages(chs []epub.Chapter, volStyle string, pages *[]pageDoc, ne
 	return walk(chs), nil
 }
 
-func splitChapterChunks(title string, paragraphs []string, nextAid func() string) []string {
+func splitChapterChunks(title string, paragraphs []string, nextAid func() string, markup map[int]string, pics *strings.Replacer) []string {
 	var chunks []string
 	var cur strings.Builder
 	fmt.Fprintf(&cur, `<h1 aid="%s">%s</h1>`, nextAid(), xmlEscape(title))
-	for _, p := range paragraphs {
+	for i, p := range paragraphs {
 		if strings.TrimSpace(p) == "" {
-			continue
+			p = "\u00a0"
 		}
-		frag := fmt.Sprintf("\n<p aid=\"%s\">%s</p>", nextAid(), xmlEscape(p))
+		v := xmlEscape(p)
+		if m := markup[i]; m != "" {
+			v = pics.Replace(m)
+		}
+		frag := fmt.Sprintf("\n<p aid=\"%s\">%s</p>", nextAid(), v)
 		if cur.Len() > 0 && cur.Len()+len(frag) > chunkTarget {
 			chunks = append(chunks, cur.String())
 			cur.Reset()
@@ -613,9 +622,12 @@ func buildStylesheet(style epub.Style, fontRef string) string {
 	}
 	if style.ParagraphEm > 0 {
 		para = append(para, fmt.Sprintf("margin:%gem 0", style.ParagraphEm))
+	} else if style.ParagraphEm == 0 {
+		para = append(para, "margin:0")
 	}
 	para = append(para, "orphans:2", "widows:2")
 	fmt.Fprintf(&b, "p{%s;}", strings.Join(para, ";"))
+	b.WriteString(`p img{max-width:100%;height:auto}.separator{display:block;text-align:center;text-indent:0}`)
 	b.WriteString(`body.coverpage{margin:0;padding:0;text-align:center;}`)
 	b.WriteString(`body.coverpage p,body.coverpage h1{text-indent:0;text-align:center;}`)
 	b.WriteString(`.cover-frame{margin:10% 8%;border:2px solid #7a2a24;padding:16% 8%;}`)

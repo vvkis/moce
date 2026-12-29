@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"unicode/utf8"
-
-	"moce/pkg/chapters"
 )
 
 func openMOBI(data []byte, format string) (Book, error) {
@@ -18,6 +16,7 @@ func openMOBI(data []byte, format string) (Book, error) {
 	if len(head) < 16 {
 		return Book{}, fmt.Errorf("无法读取这本书")
 	}
+	section := recs
 	text, meta, err := readMOBISection(recs, 0)
 	if err != nil {
 		return Book{}, err
@@ -25,6 +24,10 @@ func openMOBI(data []byte, format string) (Book, error) {
 	if meta.kf8 >= 0 && meta.kf8 < len(recs) {
 		if alt, altMeta, err := readMOBISection(recs, meta.kf8); err == nil && strings.TrimSpace(alt) != "" {
 			text = alt
+			section = recs[meta.kf8:]
+			if altMeta.image > 0 {
+				meta.image = altMeta.image + meta.kf8
+			}
 			if altMeta.title != "" {
 				meta.title = altMeta.title
 			}
@@ -33,7 +36,7 @@ func openMOBI(data []byte, format string) (Book, error) {
 			}
 		}
 	}
-	plain := HTMLToText(text)
+	plain, source := kindlePages(text, section, meta.image-(len(recs)-len(section)))
 	if strings.TrimSpace(plain) == "" {
 		return Book{}, fmt.Errorf("这本书里没有可排版的正文")
 	}
@@ -66,8 +69,8 @@ func openMOBI(data []byte, format string) (Book, error) {
 		Tags:       meta.tags,
 		Cover:      cover,
 		CoverName:  coverName,
-		Headings:   htmlHeadings(text),
-		Format:     format,
+		Headings:   source.toc.headings, Parts: source.native(), Images: source.images, NativeWarning: source.warning,
+		Format: format,
 	}, nil
 }
 
@@ -385,49 +388,6 @@ func mergeMeta(a, b mobiMeta) mobiMeta {
 		a.kf8 = b.kf8
 	}
 	return a
-}
-
-func htmlHeadings(s string) []chapters.Heading {
-	low := strings.ToLower(s)
-	var out []chapters.Heading
-	for _, level := range []int{1, 2, 3} {
-		tag := fmt.Sprintf("h%d", level)
-		from := 0
-		for {
-			idx := strings.Index(low[from:], "<"+tag)
-			if idx < 0 {
-				break
-			}
-			idx += from
-			gt := strings.Index(low[idx:], ">")
-			if gt < 0 {
-				break
-			}
-			rest := s[idx+gt+1:]
-			end := strings.Index(strings.ToLower(rest), "</"+tag)
-			if end < 0 {
-				break
-			}
-			title := strings.TrimSpace(HTMLToText(rest[:end]))
-			if title != "" {
-				out = append(out, chapters.Heading{Title: title, Depth: level})
-			}
-			from = idx + gt + 1 + end
-		}
-	}
-	if !nested(out) {
-		return nil
-	}
-	return out
-}
-
-func nested(h []chapters.Heading) bool {
-	for _, item := range h {
-		if item.Depth > 1 {
-			return true
-		}
-	}
-	return false
 }
 
 func huffDecode(data []byte, recs [][]byte, first, count int) ([]byte, error) {

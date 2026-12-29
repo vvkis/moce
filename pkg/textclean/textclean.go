@@ -48,6 +48,14 @@ func Paragraphs(lines []string, opt Options) []string {
 		line, indented := paragraphLine(raw)
 		if line == "" {
 			flush()
+			if !opt.DropEmptyLines {
+				groups = append(groups, nil)
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "“") || strings.HasPrefix(line, "「") || strings.HasPrefix(line, "『") || strings.HasPrefix(line, "\"") {
+			flush()
+			current = append(current, line)
 			continue
 		}
 		if isHardLine(line) {
@@ -101,7 +109,7 @@ func isHardLine(line string) bool {
 	}
 	r, _ := utf8.DecodeRuneInString(s)
 	switch r {
-	case '-', '*', '•', '·', '●', '○', '“', '"', '「', '『':
+	case '-', '*', '•', '·', '●', '○':
 		return true
 	}
 	i := 0
@@ -155,7 +163,7 @@ func endsSentence(s string) bool {
 	}
 	r, _ := utf8.DecodeLastRuneInString(s)
 	switch r {
-	case '。', '！', '？', '!', '?', '；', ';':
+	case '。', '！', '？', '!', '?', '；', ';', '”', '」', '』', '"':
 		return true
 	default:
 		return false

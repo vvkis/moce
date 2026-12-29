@@ -615,7 +615,18 @@ func dropTocEchoes(entries []hEntry) []hEntry {
 	}
 	var kept, run []hEntry
 	flush := func() {
-		if len(run) >= 3 {
+		// Increasing ranks form a legitimate part / volume / chapter chain.
+		nested := len(run) > 1
+		last := 0
+		for _, e := range run {
+			rank, ok := markerRank(e.title)
+			if !ok || rank <= last {
+				nested = false
+				break
+			}
+			last = rank
+		}
+		if len(run) >= 3 && !nested {
 			if len(kept) == 0 {
 				kept = append(kept, hEntry{title: "前言", toc: true})
 			}
@@ -801,6 +812,17 @@ func markerRank(title string) (rank int, parentable bool) {
 	return 3, true
 }
 
+// Empty lines between chapters are separators, not chapter content.
+func trimBlankEdges(paras []string) []string {
+	for len(paras) > 0 && paras[0] == "" {
+		paras = paras[1:]
+	}
+	for len(paras) > 0 && paras[len(paras)-1] == "" {
+		paras = paras[:len(paras)-1]
+	}
+	return paras
+}
+
 func treeFrom(entries []hEntry, clean textclean.Options) []Node {
 	var roots []Node
 	type frame struct {
@@ -809,7 +831,7 @@ func treeFrom(entries []hEntry, clean textclean.Options) []Node {
 	}
 	var stack []frame
 	for _, e := range entries {
-		paras := textclean.Paragraphs(e.lines, clean)
+		paras := trimBlankEdges(textclean.Paragraphs(e.lines, clean))
 		title := e.title
 		if title == "" {
 			if len(paras) == 0 {

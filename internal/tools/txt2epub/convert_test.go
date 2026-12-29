@@ -25,7 +25,8 @@ func fullOptions() Options {
 		DropEmptyLines:   true,
 		LineHeight:       0,
 		MarginPercent:    0,
-		ParagraphEm:      1,
+		MinLineHeight:    120,
+		ParagraphMode:    "reader",
 		IndentEm:         2,
 		FallbackRunes:    8000,
 		RemoveDupCover:   true,
@@ -250,9 +251,9 @@ func TestNestedTOCAndDefaultCSS(t *testing.T) {
 		t.Fatalf("default css locks font size:\n%s", css)
 	}
 	for _, needle := range []string{
-		"body{text-align:justify;}",
+		"body{line-height:1.2;text-align:justify;}",
 		"h1{font-size:1.5em;text-align:center;margin:2em 0 1.5em;page-break-after:avoid;}",
-		"p{text-indent:2em;margin:1em 0;orphans:2;widows:2;}",
+		"p{text-indent:2em;orphans:2;widows:2;}",
 	} {
 		if !strings.Contains(css, needle) {
 			t.Fatalf("missing %s\n%s", needle, css)
@@ -416,4 +417,90 @@ func unzip(t *testing.T, data []byte) map[string][]byte {
 		out[f.Name] = b
 	}
 	return out
+}
+
+func TestSpacingModes(t *testing.T) {
+	for _, tc := range []struct {
+		mode                       string
+		minHeight, height, spacing float64
+		wantHeight, wantMargin     string
+	}{
+		{"reader", 120, 0, 0.25, "line-height:1.2;", ""},
+		{"compact", 120, 1, 0, "line-height:1.2;", "margin:0;"},
+		{"calibre", 120, 1.3, 0, "line-height:1.3;", "margin:1em 0;"},
+		{"custom", 150, 1.2, 0.35, "line-height:1.5;", "margin:0.35em 0;"},
+		{"reader", 0, 0, 0, "", ""},
+		{"", 0, 0, 1, "", "margin:1em 0;"},
+	} {
+		opt := fullOptions()
+		opt.ParagraphMode, opt.MinLineHeight, opt.LineHeight, opt.ParagraphEm = tc.mode, tc.minHeight, tc.height, tc.spacing
+		res, err := New().convert(fileIn{Name: "test.txt", Title: "河灯", Options: opt, DataBase64: base64.StdEncoding.EncodeToString([]byte("第一章 灯\n　　河灯。")), OutputDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(res.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := unzip(t, data)
+		for name, raw := range map[string][]byte{"css": files["OEBPS/style.css"], "chapter": files["OEBPS/chapter_001.xhtml"]} {
+			if !bytes.Contains(raw, []byte("body{"+tc.wantHeight+"text-align:justify;}")) ||
+				!bytes.Contains(raw, []byte("p{text-indent:2em;"+tc.wantMargin+"orphans:2;widows:2;}")) {
+				t.Errorf("%s incorrect style: %+v", name, tc)
+			}
+		}
+	}
+}
+
+func TestExistingOutputIsNeverOverwritten(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"河灯.epub", "河灯 (2).epub"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("original"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in := fileIn{Title: "河灯", Name: "河灯.txt", OutputDir: dir, Options: fullOptions(), DataBase64: base64.StdEncoding.EncodeToString([]byte("正文。"))}
+	res, err := New().convert(in)
+	if err != nil || res.Filename != "河灯 (3).epub" || filepath.Base(res.Path) != res.Filename {
+		t.Fatalf("%+v %v", res, err)
+	}
+	for _, name := range []string{"河灯.epub", "河灯 (2).epub"} {
+		if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != "original" {
+			t.Fatalf("overwrote %s", name)
+		}
+	}
+}
+
+func TestPublicationTimestamp(t *testing.T) {
+	if got, err := normalizePublished("2025-04-12T00:00:00+08:00"); err != nil || got != "2025-04-12" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestTXTIntentionalBlankLines(t *testing.T) {
+	for _, merge := range []bool{false, true} {
+		for _, drop := range []bool{false, true} {
+			for _, title := range []string{"", "第一章 夜航\n"} {
+				opt := fullOptions()
+				opt.MergeBrokenLines, opt.DropEmptyLines = merge, drop
+				input := title + "\n甲。\n\n乙。\n\n"
+				res, err := New().convert(fileIn{Name: "example.txt", Options: opt, ReturnBytes: true, DataBase64: base64.StdEncoding.EncodeToString([]byte(input))})
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := base64.StdEncoding.DecodeString(res.DataBase64)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body := string(unzip(t, data)["OEBPS/chapter_001.xhtml"])
+				want := 0
+				if !drop {
+					want = 1
+				}
+				if strings.Count(body, "<p>&#160;</p>") != want {
+					t.Fatalf("merge %t drop %t: %s", merge, drop, body)
+				}
+			}
+		}
+	}
 }

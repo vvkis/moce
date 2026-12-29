@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -18,6 +19,7 @@ const mimetype = "application/epub+zip"
 // Chapter is one node in the table of contents.
 // A node with paragraphs becomes its own XHTML file. Children are nested in the TOC.
 type Chapter struct {
+	Markup     map[int]string
 	Title      string
 	Paragraphs []string
 	Children   []Chapter
@@ -26,8 +28,8 @@ type Chapter struct {
 // Style is the EPUB stylesheet.
 // FontSizePt 0 does not set a body font size, so Kindle and KOReader can still change it.
 // A positive value is a scale against a 12pt baseline, written as em, never px.
-// LineHeight 0, MarginPercent 0, ParagraphEm 0, and IndentEm 0 omit those declarations.
-// The shipped default matches moon convert/html2epub.lua.
+// LineHeight 0, MarginPercent 0 and IndentEm 0 omit those declarations.
+// ParagraphEm 0 explicitly removes spacing. ReaderSpacing omits the margin.
 type Style struct {
 	FontSizePt    int
 	LineHeight    float64
@@ -39,12 +41,12 @@ type Style struct {
 	FontFormat    string // truetype or opentype
 }
 
-// DefaultStyle aligns with Calibre's default Kindle typography:
-// omit body line-height and margin so Kindle's native line-spacing and margin
-// controls stay active (tight intra-paragraph spacing), while using 1em
-// paragraph spacing for clear visual separation between paragraphs.
+const ReaderSpacing = -1
+const DefaultMinLineHeight = 120
+
+// DefaultStyle sets a unitless line height and leaves margins to the reader.
 func DefaultStyle() Style {
-	return Style{LineHeight: 0, MarginPercent: 0, ParagraphEm: 1, IndentEm: 2}
+	return Style{IndentEm: 2, ParagraphEm: ReaderSpacing, LineHeight: DefaultMinLineHeight / 100.0}
 }
 
 // MoonDefaultStyle is kept as an alias to DefaultStyle for callers.
@@ -52,8 +54,14 @@ func MoonDefaultStyle() Style {
 	return DefaultStyle()
 }
 
+type Picture struct {
+	Name, MIME string
+	Data       []byte
+}
+
 // Book is the document to pack.
 type Book struct {
+	Pictures []Picture
 	Title    string
 	Author   string
 	Language string
@@ -87,6 +95,7 @@ type Book struct {
 }
 
 type doc struct {
+	markup          map[int]string
 	id, href, title string
 	paragraphs      []string
 	divider         bool
@@ -161,12 +170,23 @@ func Write(book Book) ([]byte, error) {
 		ZipFile{Name: "OEBPS/nav.xhtml", Data: []byte(navXHTML(book.Title, toc, !book.HideCoverInTOC))},
 		ZipFile{Name: "OEBPS/toc.ncx", Data: []byte(ncxXML(book.Title, book.Author, uid, toc, !book.HideCoverInTOC))},
 	)
+	for _, pic := range book.Pictures {
+		oebps = append(oebps, ZipFile{Name: "OEBPS/" + pic.Name, Data: pic.Data})
+	}
+	destinations := map[string]string{}
+	for _, d := range docs {
+		for _, fragment := range d.markup {
+			for _, key := range anchorID.FindAllStringSubmatch(fragment, -1) {
+				destinations[key[1]] = d.href
+			}
+		}
+	}
 	for _, d := range docs {
 		var html string
 		if d.divider {
 			html = volumeDividerXHTML(d.title, d.childCount, book.Style)
 		} else {
-			html = chapterXHTML(d.title, d.paragraphs, book.Style)
+			html = chapterXHTML(d.title, d.paragraphs, book.Style, d.markup, destinations)
 		}
 		oebps = append(oebps, ZipFile{Name: "OEBPS/" + d.href, Data: []byte(html)})
 	}
@@ -175,6 +195,14 @@ func Write(book Book) ([]byte, error) {
 	}
 	opf := contentOPF(book, uid, modified, docs, textCover)
 	oebps = append(oebps, ZipFile{Name: "OEBPS/content.opf", Data: []byte(opf)})
+	for i, f := range oebps {
+		if strings.HasSuffix(f.Name, ".xhtml") && book.Language != "" {
+			head, body, ok := strings.Cut(string(f.Data), "<head")
+			if ok {
+				oebps[i].Data = []byte(strings.ReplaceAll(head, `lang="zh"`, `lang="`+xmlEscape(book.Language)+`"`) + "<head" + body)
+			}
+		}
+	}
 	files = append(files, oebps...)
 	return WriteZip(files, book.Modified)
 }
@@ -220,7 +248,7 @@ func prepare(chapters []Chapter, volumeStyle string) ([]doc, []tocNode, error) {
 				id:         id,
 				href:       href,
 				title:      title,
-				paragraphs: c.Paragraphs,
+				paragraphs: c.Paragraphs, markup: c.Markup,
 				divider:    emptyParent && volumeStyle == "divider",
 				childCount: countDescendants(c.Children),
 			}
@@ -263,6 +291,9 @@ func contentOPF(book Book, uid, modified string, docs []doc, textCover bool) str
 	}
 	if book.Style.EmbedFont {
 		fmt.Fprintf(&b, `    <item id="font1" href="fonts/embedded%s" media-type="%s"/>`+"\n", xmlEscape(book.FontExt), xmlEscape(book.FontMIME))
+	}
+	for i, pic := range book.Pictures {
+		fmt.Fprintf(&b, `    <item id="pic%d" href="%s" media-type="%s"/>`+"\n", i, xmlEscape(pic.Name), xmlEscape(pic.MIME))
 	}
 	b.WriteString(`  </manifest>` + "\n")
 	b.WriteString(`  <spine toc="ncx">` + "\n")
@@ -394,9 +425,12 @@ func stylesheet(style Style) string {
 	}
 	if style.ParagraphEm > 0 {
 		para = append(para, fmt.Sprintf("margin:%gem 0", style.ParagraphEm))
+	} else if style.ParagraphEm == 0 {
+		para = append(para, "margin:0")
 	}
 	para = append(para, "orphans:2", "widows:2")
 	fmt.Fprintf(&b, "p{%s;}", strings.Join(para, ";"))
+	b.WriteString(`p img{max-width:100%;height:auto}.separator{display:block;text-align:center;text-indent:0}`)
 	b.WriteString(`body.coverpage{margin:0;padding:0;text-align:center;}`)
 	b.WriteString(`body.coverpage p,body.coverpage h1{text-indent:0;text-align:center;}`)
 	b.WriteString(`.cover-frame{margin:10% 8%;border:2px solid #7a2a24;padding:16% 8%;}`)
@@ -458,11 +492,26 @@ func volumeDividerXHTML(title string, childCount int, style Style) string {
 		`</html>` + "\n"
 }
 
-func chapterXHTML(title string, paragraphs []string, style Style) string {
+var anchorID = regexp.MustCompile(` id="(mo[0-9]+)"`)
+var anchorHref = regexp.MustCompile(` href="#mo[0-9]+"`)
+
+func chapterXHTML(title string, paragraphs []string, style Style, markup map[int]string, dest map[string]string) string {
 	var body strings.Builder
 	fmt.Fprintf(&body, "<h1>%s</h1>", xmlEscape(title))
-	for _, p := range paragraphs {
+	for i, p := range paragraphs {
+		if fragment := markup[i]; fragment != "" {
+			fragment = anchorHref.ReplaceAllStringFunc(fragment, func(ref string) string {
+				key := ref[8 : len(ref)-1]
+				if file := dest[key]; file != "" {
+					return ` href="` + file + "#" + key + `"`
+				}
+				return ""
+			})
+			fmt.Fprintf(&body, "\n<p>%s</p>", fragment)
+			continue
+		}
 		if strings.TrimSpace(p) == "" {
+			body.WriteString("\n<p>&#160;</p>")
 			continue
 		}
 		fmt.Fprintf(&body, "\n<p>%s</p>", xmlEscape(p))

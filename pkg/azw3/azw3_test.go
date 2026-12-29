@@ -281,3 +281,27 @@ func parsePalmRecords(t *testing.T, data []byte) [][]byte {
 	}
 	return recs
 }
+
+func TestPackedLineHeightAndParagraphSpacing(t *testing.T) {
+	for _, tc := range []struct {
+		spacing float64
+		margin  string
+	}{{epub.ReaderSpacing, ""}, {0, "margin:0;"}, {1, "margin:1em 0;"}} {
+		book := sampleBook(t)
+		book.Style.ParagraphEm = tc.spacing
+		raw, err := Write(book)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recs := parsePalmRecords(t, raw)
+		var flow bytes.Buffer
+		end := int(binary.BigEndian.Uint16(recs[0][8:10]))
+		for i := 1; i <= end; i++ {
+			flow.Write(decompressPalmDOC(stripTrailingTestData(recs[i], 3)))
+		}
+		if !strings.Contains(flow.String(), "body{line-height:1.2;text-align:justify;}") ||
+			!strings.Contains(flow.String(), "p{text-indent:2em;"+tc.margin+"orphans:2;widows:2;}") {
+			t.Fatalf("missing packed style for %g", tc.spacing)
+		}
+	}
+}

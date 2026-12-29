@@ -39,6 +39,7 @@ type storedJob struct {
 
 var (
 	jobMu   sync.Mutex
+	saveMu  sync.Mutex
 	jobList []*storedJob
 	jobData string
 	pumping bool
@@ -143,15 +144,16 @@ func (t *Tool) pump() {
 	jobMu.Unlock()
 	go func() {
 		for {
-			job := claimQueued()
+			// Claim a job and update the worker state under one lock. An
+			// enqueue must see either a running worker or an idle queue.
+			jobMu.Lock()
+			job := claimQueuedLocked()
 			if job == nil {
-				jobMu.Lock()
 				pumping = false
 				jobMu.Unlock()
 				return
 			}
 			ctx, cancel := context.WithCancel(context.Background())
-			jobMu.Lock()
 			job.cancel = cancel
 			job.Status = "extracting"
 			job.Step = "提取正文"
@@ -168,7 +170,7 @@ func (t *Tool) pump() {
 				jobMu.Unlock()
 			})
 			result, err := t.convert(job.Input)
-			cancelled := ctx.Err() != nil || (err != nil && err.Error() == "已取消")
+			cancelled := err != nil && ctx.Err() != nil
 			setHook(nil)
 			setActive(nil)
 			cancel()
@@ -183,7 +185,7 @@ func (t *Tool) pump() {
 				job.Error = err.Error()
 			} else {
 				job.Status = "done"
-				job.Step = "完成"
+				job.Step = fmt.Sprintf("已回读核对 %d 章", result.ChapterCount)
 				job.Progress = 1
 				job.OutputPath = result.Path
 			}
@@ -195,9 +197,7 @@ func (t *Tool) pump() {
 	}()
 }
 
-func claimQueued() *storedJob {
-	jobMu.Lock()
-	defer jobMu.Unlock()
+func claimQueuedLocked() *storedJob {
 	for _, job := range jobList {
 		if job.Status == "queued" {
 			return job
@@ -219,8 +219,8 @@ func cancelJob(id string) {
 			job.Finished = time.Now()
 		} else if job.cancel != nil {
 			job.cancel()
-			job.Status = "cancelled"
-			job.Step = "已取消"
+			// Don't expose Retry until the worker has finished this attempt.
+			job.Step = "正在取消"
 		}
 	}
 	go saveJobs()
@@ -247,6 +247,7 @@ func retryJob(t *Tool, id string) error {
 	found.Progress = 0
 	found.Error = ""
 	found.OutputPath = ""
+	found.Started = time.Time{}
 	found.Finished = time.Time{}
 	jobMu.Unlock()
 	saveJobs()
@@ -281,7 +282,7 @@ func listJobViews() []jobView {
 			start = now
 		}
 		elapsed := now.Sub(start)
-		if !job.Finished.IsZero() {
+		if !job.Started.IsZero() && !job.Finished.IsZero() {
 			elapsed = job.Finished.Sub(job.Started)
 		}
 		view.Elapsed = formatElapsed(elapsed)
@@ -387,9 +388,14 @@ func report(step string, frac float64) {
 }
 
 func saveJobs() {
+	saveMu.Lock()
+	defer saveMu.Unlock()
 	jobMu.Lock()
 	dir := jobData
-	snap := append([]*storedJob(nil), jobList...)
+	snap := make([]storedJob, len(jobList))
+	for i, job := range jobList {
+		snap[i] = *job
+	}
 	jobMu.Unlock()
 	if dir == "" {
 		return
@@ -399,7 +405,15 @@ func saveJobs() {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(filepath.Join(dir, "jobs.json"), body, 0o644)
+	f, err := os.OpenFile(filepath.Join(dir, "jobs-"+newID()+".tmp"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return
+	}
+	_, writeErr := f.Write(body)
+	closeErr := f.Close()
+	if writeErr != nil || closeErr != nil || os.Rename(f.Name(), filepath.Join(dir, "jobs.json")) != nil {
+		_ = os.Remove(f.Name())
+	}
 }
 
 func loadJobs() {
@@ -419,10 +433,14 @@ func loadJobs() {
 	}
 	jobMu.Lock()
 	for _, job := range snap {
+		if job == nil {
+			continue
+		}
 		switch job.Status {
 		case "extracting", "detecting", "packaging", "queued":
-			job.Status = "queued"
-			job.Step = "排队"
+			job.Status = "failed"
+			job.Step = "已中断"
+			job.Error = "上次退出时任务未完成，可点击重试。"
 			job.Progress = 0
 		}
 		jobList = append(jobList, job)

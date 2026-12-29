@@ -101,7 +101,7 @@ export default function App() {
           ) : null}
           {!loading && page === "progress" ? <ProgressPage /> : null}
           {!loading && page === "accounts" ? <AccountsPage /> : null}
-          {!loading && page === "tool" && meta && Panel ? <Panel meta={meta} /> : null}
+          {!loading && meta && Panel ? <div hidden={page !== "tool"} className="h-full"><Panel meta={meta} /></div> : null}
           {!loading && page === "tool" && meta && !Panel ? <GenericPanel meta={meta} /> : null}
         </main>
         {report ? <DonePanel items={report} onClose={() => setReport(null)} onProgress={() => setPage("progress")} /> : null}

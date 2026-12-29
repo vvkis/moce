@@ -5,27 +5,33 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"io"
+	"net/url"
 	"path"
 	"strings"
 
 	"moce/pkg/chapters"
+	"moce/pkg/epub"
 )
 
 // Book is the text and metadata pulled out of an existing ebook.
 type Book struct {
-	Text       string
-	Title      string
-	Author     string
-	Publisher  string
-	Language   string
-	Published  string
-	Identifier string
-	Intro      string
-	Tags       []string
-	Cover      []byte
-	CoverName  string
-	Headings   []chapters.Heading
-	Format     string
+	Text          string
+	Title         string
+	Author        string
+	Publisher     string
+	Language      string
+	Published     string
+	Identifier    string
+	Intro         string
+	Tags          []string
+	Cover         []byte
+	CoverName     string
+	Headings      []chapters.Heading
+	Format        string
+	Parts         []chapters.Part
+	Images        []epub.Picture
+	NativeWarning string
 }
 
 func openEPUB(data []byte) (Book, error) {
@@ -75,19 +81,32 @@ func readZip(files map[string]*zip.File, name string) ([]byte, error) {
 		return nil, err
 	}
 	defer r.Close()
-	buf := make([]byte, 0, f.UncompressedSize64)
-	tmp := make([]byte, 32<<10)
-	for {
-		n, err := r.Read(tmp)
-		buf = append(buf, tmp[:n]...)
-		if err != nil {
-			break
-		}
-		if len(buf) > 40<<20 {
-			break
-		}
+	const maxEntry = 40 << 20
+	if f.UncompressedSize64 > maxEntry {
+		return nil, fmt.Errorf("文件超过 40 MiB")
+	}
+	buf, err := io.ReadAll(io.LimitReader(r, maxEntry+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(buf) > maxEntry {
+		return nil, fmt.Errorf("文件超过 40 MiB")
 	}
 	return buf, nil
+}
+
+// Resolve EPUB URI references against the archive, without treating '+'
+// in a file name as a space or an escaped '#' as a fragment separator.
+func epubPath(dir, href string) string {
+	file, _, _ := strings.Cut(href, "#")
+	file, _, _ = strings.Cut(file, "?")
+	if decoded, err := url.PathUnescape(file); err == nil {
+		file = decoded
+	}
+	if strings.HasPrefix(file, "/") {
+		return strings.TrimPrefix(path.Clean(file), "/")
+	}
+	return path.Join(dir, file)
 }
 
 func containerRoot(data []byte) string {
@@ -145,7 +164,7 @@ func parseOPF(data []byte, dir string, files map[string]*zip.File) (Book, error)
 	byID := map[string]string{}
 	var navHref, ncxHref, coverHref, coverName, coverPageHref string
 	for _, item := range opf.Manifest.Items {
-		href := path.Join(dir, item.Href)
+		href := epubPath(dir, item.Href)
 		byID[item.ID] = href
 		if strings.Contains(item.Properties, "nav") || strings.HasSuffix(item.Href, "nav.xhtml") {
 			navHref = href
@@ -167,7 +186,7 @@ func parseOPF(data []byte, dir string, files map[string]*zip.File) (Book, error)
 				clean = clean[:i]
 			}
 			if clean != "" {
-				coverPageHref = path.Join(dir, clean)
+				coverPageHref = epubPath(dir, clean)
 			}
 		}
 	}
@@ -178,24 +197,49 @@ func parseOPF(data []byte, dir string, files map[string]*zip.File) (Book, error)
 			}
 		}
 	}
+	var toc epubTOC
+	if navHref != "" {
+		if raw, err := readZip(files, navHref); err == nil {
+			toc = parseNav(raw, path.Dir(navHref))
+		}
+	}
+	if len(toc.headings) == 0 && ncxHref != "" {
+		if raw, err := readZip(files, ncxHref); err == nil {
+			toc = parseNCX(raw, path.Dir(ncxHref))
+		}
+	}
 	var text strings.Builder
+	source := sourceBook{toc: toc}
+	source.image = func(file, src string) []byte {
+		key := epubPath(path.Dir(file), src)
+		if key == coverHref {
+			return nil
+		}
+		b, _ := readZip(files, key)
+		return b
+	}
 	for _, ref := range opf.Spine.Refs {
 		href := byID[ref.IDRef]
 		if href == "" {
-			continue
+			return Book{}, fmt.Errorf("EPUB 正文清单缺少条目 %q", ref.IDRef)
 		}
 		if navHref != "" && href == navHref {
 			continue
 		}
 		body, err := readZip(files, href)
 		if err != nil {
-			continue
+			return Book{}, fmt.Errorf("无法读取 EPUB 正文 %q：%w", href, err)
 		}
-		chunk := HTMLToText(string(body))
-		if chunk == "" {
-			continue
+		page, err := source.page(body, href)
+		chunk := page.text()
+		if err != nil {
+			return Book{}, fmt.Errorf("无法解析 EPUB 正文 %q：%w", href, err)
 		}
 		if coverPageHref != "" && href == coverPageHref && isPureCoverText(chunk, first(opf.Metadata.Titles), first(opf.Metadata.Creators)) {
+			continue
+		}
+		source.addPage(page, href)
+		if chunk == "" {
 			continue
 		}
 		if text.Len() > 0 {
@@ -206,19 +250,9 @@ func parseOPF(data []byte, dir string, files map[string]*zip.File) (Book, error)
 	if strings.TrimSpace(text.String()) == "" {
 		return Book{}, fmt.Errorf("这本书里没有可排版的正文")
 	}
-	var headings []chapters.Heading
-	if navHref != "" {
-		if raw, err := readZip(files, navHref); err == nil {
-			headings = navHeadings(raw)
-		}
-	}
-	if len(headings) == 0 && ncxHref != "" {
-		if raw, err := readZip(files, ncxHref); err == nil {
-			headings = ncxHeadings(raw)
-		}
-	}
 	out := Book{
-		Text:       text.String(),
+		Text:  text.String(),
+		Parts: source.native(), Images: source.images, NativeWarning: source.warning,
 		Title:      first(opf.Metadata.Titles),
 		Author:     strings.Join(cleanList(opf.Metadata.Creators), " & "),
 		Publisher:  first(opf.Metadata.Publisher),
@@ -227,7 +261,7 @@ func parseOPF(data []byte, dir string, files map[string]*zip.File) (Book, error)
 		Identifier: isbnOf(opf.Metadata.Identifiers),
 		Intro:      first(opf.Metadata.Description),
 		Tags:       cleanList(opf.Metadata.Subjects),
-		Headings:   headings,
+		Headings:   toc.headings,
 	}
 	if coverHref != "" {
 		if raw, err := readZip(files, coverHref); err == nil && len(raw) > 0 {
@@ -298,114 +332,4 @@ func digits(s string) string {
 		}
 	}
 	return b.String()
-}
-
-func navHeadings(data []byte) []chapters.Heading {
-	return nestHeadings(string(data), "ol", "li", "a")
-}
-
-func ncxHeadings(data []byte) []chapters.Heading {
-	return nestHeadings(string(data), "navMap", "navPoint", "text")
-}
-
-func nestHeadings(s, list, item, label string) []chapters.Heading {
-	var out []chapters.Heading
-	var walk func(chunk string, depth int)
-	walk = func(chunk string, depth int) {
-		for _, block := range splitBlocks(chunk, item) {
-			title := innerText(block, label)
-			if title != "" {
-				out = append(out, chapters.Heading{Title: title, Depth: depth})
-			}
-			if nested := nestedBlock(block, list); nested != "" {
-				walk(nested, depth+1)
-			}
-		}
-	}
-	body := nestedBlock(s, list)
-	if body == "" {
-		body = s
-	}
-	walk(body, 1)
-	return out
-}
-
-func splitBlocks(s, tag string) []string {
-	low := strings.ToLower(s)
-	open := "<" + tag
-	close := "</" + tag + ">"
-	var out []string
-	i := 0
-	for {
-		start := strings.Index(low[i:], open)
-		if start < 0 {
-			break
-		}
-		start += i
-		gt := strings.Index(low[start:], ">")
-		if gt < 0 {
-			break
-		}
-		contentStart := start + gt + 1
-		depth := 1
-		pos := contentStart
-		end := -1
-		for pos < len(low) && depth > 0 {
-			nextOpen := strings.Index(low[pos:], open)
-			nextClose := strings.Index(low[pos:], close)
-			if nextClose < 0 {
-				break
-			}
-			if nextOpen >= 0 && nextOpen < nextClose {
-				depth++
-				pos += nextOpen + len(open)
-				continue
-			}
-			depth--
-			if depth == 0 {
-				end = pos + nextClose
-				break
-			}
-			pos += nextClose + len(close)
-		}
-		if end < 0 {
-			break
-		}
-		out = append(out, s[contentStart:end])
-		i = end + len(close)
-	}
-	return out
-}
-
-func nestedBlock(s, tag string) string {
-	low := strings.ToLower(s)
-	open := "<" + tag
-	idx := strings.Index(low, open)
-	if idx < 0 {
-		return ""
-	}
-	gt := strings.Index(low[idx:], ">")
-	if gt < 0 {
-		return ""
-	}
-	return s[idx+gt+1:]
-}
-
-func innerText(block, tag string) string {
-	low := strings.ToLower(block)
-	open := "<" + tag
-	idx := strings.Index(low, open)
-	if idx < 0 {
-		return ""
-	}
-	gt := strings.Index(low[idx:], ">")
-	if gt < 0 {
-		return ""
-	}
-	rest := block[idx+gt+1:]
-	end := strings.Index(strings.ToLower(rest), "</"+tag)
-	if end < 0 {
-		end = len(rest)
-	}
-	return strings.TrimSpace(HTMLToText(rest[:end]))
 }

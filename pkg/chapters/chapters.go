@@ -48,16 +48,18 @@ type Node struct {
 	Title      string
 	Paragraphs []string
 	Children   []Node
+	Markup     map[int]string
 }
 
 // Entry is a flattened TOC row for previews.
 type Entry struct {
-	Title      string `json:"title"`
-	Level      int    `json:"level"`
-	Kind       string `json:"kind"`
-	Paragraphs int    `json:"paragraphs"`
-	Runes      int    `json:"runes"`
-	Snippet    string `json:"snippet"`
+	Issues     []string `json:"issues,omitempty"`
+	Title      string   `json:"title"`
+	Level      int      `json:"level"`
+	Kind       string   `json:"kind"`
+	Paragraphs int      `json:"paragraphs"`
+	Runes      int      `json:"runes"`
+	Snippet    string   `json:"snippet"`
 }
 
 // Edit describes a user adjustment to one entry in Flatten(nodes).
@@ -79,6 +81,7 @@ type Result struct {
 }
 
 var (
+	rePunctuatedChapter = regexp.MustCompile(`^第\s*` + numeralClass + `\s*章[\s　]+[^。]+。$`)
 	rootSpecial         = regexp.MustCompile(`^(序章|楔子|前言|序言|引言|引子|尾声|后记|终章|大结局|完结感言|完本感言|附录)`)
 	reFanwai            = regexp.MustCompile(`^番外`)
 	reVolumeCloser      = regexp.MustCompile(`^第\s*` + numeralClass + `\s*[卷部]` + closerSep + closerWord + `$`)
@@ -137,7 +140,7 @@ func Split(text string, opt Options) (Result, error) {
 	var sections []section
 	cur := -1
 	anyHeading := false
-	for _, line := range lines {
+	for i, line := range lines {
 		trimmed := trimOuter(line)
 		display := stripDatePrefix(trimmed)
 		// 「第五卷 完」「本卷完」 close the previous chapter. They are not TOC nodes.
@@ -156,6 +159,12 @@ func Split(text string, opt Options) (Result, error) {
 		var shortVol bool
 		if useMoon {
 			title, ok = chapterTitle(trimmed)
+			// Some TXT titles end with a full stop. Require a section break
+			// and a separated chapter number before relaxing the prose check.
+			if !ok && len(opt.Headings) == 0 && line == trimmed && (i == 0 || trimOuter(lines[i-1]) == "") &&
+				len(trimmed) <= maxTocEntryBytes && rePunctuatedChapter.MatchString(trimmed) {
+				title, ok = trimmed, true
+			}
 			if ok {
 				_, _, shortVol = splitShortVolume(title)
 			}
@@ -203,8 +212,8 @@ func Split(text string, opt Options) (Result, error) {
 		preserved := preserve(entries, opt.Headings) != nil
 		entries = organize(entries, opt.Headings)
 		entries = mergeHidden(entries)
-		entries = groupFanwai(entries)
 		if !preserved {
+			entries = groupFanwai(entries)
 			entries = nestByRank(entries)
 		}
 		clean := textclean.Options{MergeBrokenLines: opt.MergeBrokenLines, DropEmptyLines: opt.DropEmptyLines}
@@ -429,12 +438,7 @@ func fallback(lines []string, opt Options) ([]Node, error) {
 		MergeBrokenLines: opt.MergeBrokenLines,
 		DropEmptyLines:   opt.DropEmptyLines,
 	})
-	var kept []string
-	for _, p := range paras {
-		if p != "" {
-			kept = append(kept, p)
-		}
-	}
+	kept := trimBlankEdges(paras)
 	if len(kept) == 0 {
 		return nil, fmt.Errorf("没有可转换的正文")
 	}
@@ -447,7 +451,7 @@ func fallback(lines []string, opt Options) ([]Node, error) {
 			return
 		}
 		title := fmt.Sprintf("第%d部分", part)
-		nodes = append(nodes, Node{Title: title, Paragraphs: append([]string(nil), cur...)})
+		nodes = append(nodes, Node{Title: title, Paragraphs: append([]string(nil), trimBlankEdges(cur)...)})
 		part++
 		cur = nil
 		count = 0
@@ -476,12 +480,14 @@ func matchHeading(trimmed string, chapterRe, volumeRe *regexp.Regexp) (kind int,
 	if n > maxHeadingRunes {
 		return 0, false, "", false
 	}
-	// Sentence punctuation is fine on a short line that still starts as 第X章/卷.
-	// A long line, or one that only mentions 第X章 mid-sentence, is body text.
-	if strings.ContainsAny(display, "。！？!?") && n > 40 {
-		return 0, false, "", false
+	// An explicit pattern takes precedence over the default prose heuristic.
+	if chapterRe.String() != DefaultChapterPattern && prefixMatch(chapterRe, display) {
+		return 1, rootSpecial.MatchString(display), cleanTitle(display), true
 	}
-	if strings.Contains(display, "。") {
+	if volumeRe.String() != DefaultVolumePattern && prefixMatch(volumeRe, display) {
+		return 2, false, cleanTitle(display), true
+	}
+	if strings.Contains(display, "。") && !rePunctuatedChapter.MatchString(display) {
 		return 0, false, "", false
 	}
 	if isFanwaiHeading(display) {
@@ -594,74 +600,101 @@ func ApplyEdits(res Result, edits []Edit) Result {
 	for _, e := range edits {
 		byIdx[e.Index] = e
 	}
-	type flatNode struct {
-		title      string
-		level      int
-		paragraphs []string
-	}
-	var flat []flatNode
+	var flat []Part
 	var walk func([]Node, int)
 	walk = func(ns []Node, lvl int) {
 		for _, n := range ns {
-			flat = append(flat, flatNode{
-				title:      n.Title,
-				level:      lvl,
-				paragraphs: append([]string(nil), n.Paragraphs...),
+			flat = append(flat, Part{
+				Title: n.Title, Markup: n.Markup,
+				Level:      lvl,
+				Paragraphs: append([]string(nil), n.Paragraphs...),
 			})
 			walk(n.Children, lvl+1)
 		}
 	}
 	walk(res.Nodes, 1)
 
-	var kept []flatNode
+	var kept []Part
 	var leading []string
+	var marks map[int]string
 	for i, item := range flat {
 		ed, ok := byIdx[i]
 		if ok && ed.Merge {
 			var bits []string
-			if strings.TrimSpace(item.title) != "" {
-				bits = append(bits, item.title)
+			if strings.TrimSpace(item.Title) != "" {
+				bits = append(bits, item.Title)
 			}
-			bits = append(bits, item.paragraphs...)
+			bits = append(bits, item.Paragraphs...)
 			if len(kept) > 0 {
-				kept[len(kept)-1].paragraphs = append(kept[len(kept)-1].paragraphs, bits...)
+				prev := &kept[len(kept)-1]
+				prev.Markup = combineMarks(prev.Markup, item.Markup, len(prev.Paragraphs)+len(bits)-len(item.Paragraphs))
+				prev.Paragraphs = append(prev.Paragraphs, bits...)
 			} else {
+				marks = combineMarks(marks, item.Markup, len(leading)+len(bits)-len(item.Paragraphs))
 				leading = append(leading, bits...)
 			}
 			continue
 		}
 		if ok {
 			if t := strings.TrimSpace(ed.Title); t != "" {
-				item.title = t
+				item.Title = t
 			}
 			if ed.Level > 0 {
-				item.level = ed.Level
+				item.Level = ed.Level
 			} else if ed.Delta != 0 {
-				item.level += ed.Delta
+				item.Level += ed.Delta
 			}
 		}
-		if item.level < 1 {
-			item.level = 1
+		if item.Level < 1 {
+			item.Level = 1
 		}
 		if len(kept) == 0 {
-			item.level = 1
+			item.Level = 1
 			if len(leading) > 0 {
-				item.paragraphs = append(append([]string(nil), leading...), item.paragraphs...)
+				item.Markup = combineMarks(marks, item.Markup, len(leading))
+				item.Paragraphs = append(append([]string(nil), leading...), item.Paragraphs...)
 				leading = nil
 			}
-		} else if item.level > kept[len(kept)-1].level+1 {
-			item.level = kept[len(kept)-1].level + 1
+		} else if item.Level > kept[len(kept)-1].Level+1 {
+			item.Level = kept[len(kept)-1].Level + 1
 		}
 		kept = append(kept, item)
 	}
 	if len(kept) == 0 {
 		if len(leading) > 0 {
-			kept = append(kept, flatNode{title: "正文", level: 1, paragraphs: leading})
+			kept = append(kept, Part{Title: "正文", Level: 1, Paragraphs: leading, Markup: marks})
 		} else {
 			return res
 		}
 	}
 
+	return FromParts(kept, res.Fallback)
+}
+
+// Part is an ordered source chapter. Markup contains only sanitized inline
+// fragments for specific paragraphs, never raw source HTML.
+type Part struct {
+	Title      string
+	Level      int
+	Paragraphs []string
+	Markup     map[int]string
+}
+
+func combineMarks(a, b map[int]string, offset int) map[int]string {
+	if len(b) == 0 {
+		return a
+	}
+	out := make(map[int]string, len(a)+len(b))
+	for i, v := range a {
+		out[i] = v
+	}
+	for i, v := range b {
+		out[i+offset] = v
+	}
+	return out
+}
+
+func FromParts(kept []Part, fallback bool) Result {
 	var roots []Node
 	type frame struct {
 		depth int
@@ -669,8 +702,8 @@ func ApplyEdits(res Result, edits []Edit) Result {
 	}
 	var stack []frame
 	for _, item := range kept {
-		node := Node{Title: item.title, Paragraphs: item.paragraphs}
-		for len(stack) > 0 && stack[len(stack)-1].depth >= item.level {
+		node := Node{Title: item.Title, Paragraphs: item.Paragraphs, Markup: item.Markup}
+		for len(stack) > 0 && stack[len(stack)-1].depth >= item.Level {
 			stack = stack[:len(stack)-1]
 		}
 		var p []int
@@ -682,9 +715,9 @@ func ApplyEdits(res Result, edits []Edit) Result {
 			parent.Children = append(parent.Children, node)
 			p = append(append([]int{}, stack[len(stack)-1].path...), len(parent.Children)-1)
 		}
-		stack = append(stack, frame{depth: item.level, path: p})
+		stack = append(stack, frame{depth: item.Level, path: p})
 	}
-	return finish(roots, res.Fallback)
+	return finish(roots, fallback)
 }
 
 func snippet(s string) string {

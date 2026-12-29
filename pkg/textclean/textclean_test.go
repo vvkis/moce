@@ -49,3 +49,10 @@ func TestNoMergeKeepsLines(t *testing.T) {
 		t.Fatalf("keep %#v", got)
 	}
 }
+
+func TestWrapWithinDialogue(t *testing.T) {
+	got := Paragraphs([]string{"“一盏", "灯。”", "“两盏灯。”"}, Options{MergeBrokenLines: true})
+	if !reflect.DeepEqual(got, []string{"“一盏灯。”", "“两盏灯。”"}) {
+		t.Fatal(got)
+	}
+}

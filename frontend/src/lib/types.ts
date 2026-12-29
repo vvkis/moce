@@ -22,6 +22,7 @@ export type ToolMeta = {
 }
 
 export type ProbeEntry = {
+  issues?: string[]
   title: string
   level: number
   kind: string
@@ -39,6 +40,9 @@ export type TocEdit = {
 }
 
 export type ProbeResult = {
+  native: boolean
+  sourceKey: string
+  changes: number
   title: string
   author: string
   encoding: string

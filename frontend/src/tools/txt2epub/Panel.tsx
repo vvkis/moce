@@ -27,6 +27,9 @@ import {
   Trash2,
   Type,
 } from "lucide-react"
+import { totals } from "./toc"
+import { Reading, Styles, Cleaning, cleanDefaults } from "./Reading"
+import { restoreDraft, saveDraft } from "./workspace"
 import { ChapterPreview } from "./ChapterPreview"
 import { ScrapeDialog } from "./ScrapeDialog"
 import { ShellContext } from "@/shell"
@@ -83,12 +86,22 @@ type Job = {
   status: "probing" | "ready" | "converting" | "done" | "error"
   error?: string
   probe?: ProbeResult
+  savedKey?: string
+  droppedEdits?: boolean
+  probeToken?: symbol
+  probeKey?: string
   outputPath?: string
   outputName?: string
   outputBytes?: number
 }
 
+type Template = {name:string; options:Record<string,unknown>}
+type Draft = {jobs:Job[]; options: Record<string,unknown>; templates:Template[]; selected:string; font:Attachment|null;cover:Attachment|null}
+function stats(job:Job) {
+  return totals(job.probe?.entries ?? [], job.tocEdits)
+}
 const detectKeys = [
+  "importMode", ...Object.keys(cleanDefaults),
   "chapterPattern",
   "volumePattern",
   "mergeBrokenLines",
@@ -97,7 +110,11 @@ const detectKeys = [
   "fallbackRunes",
 ]
 
-const quickOptionKeys = new Set(["volumePageStyle", "inlineToc", "includeCoverInToc"])
+const quickOptionKeys = new Set(["importMode","volumePageStyle", "paragraphMode", "paragraphEm", "inlineToc", "includeCoverInToc"])
+
+function detectionKey(options: Record<string, unknown>) {
+  return JSON.stringify(detectKeys.map((key) => options[key]))
+}
 
 export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
   const shell = useContext(ShellContext)
@@ -146,7 +163,13 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
     [bookFields],
   )
 
-  const [options, setOptions] = useState<Record<string, unknown>>(() => defaults(bookFields))
+  const [options, setOptions] = useState<Record<string, unknown>>(() => ({...defaults(bookFields),...cleanDefaults}))
+  const [restored, setRestored] = useState(false)
+  const [saveEnabled,setSaveEnabled]=useState(false)
+  const [templates,setTemplates]=useState<Template[]>([])
+  const [templateName,setTemplateName]=useState("")
+  const [reading,setReading]=useState<{id:string;index:number}>()
+  function change(patch:Record<string,unknown>){ setOptions(prev=>({...prev,...patch})) }
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [jobs, setJobs] = useState<Job[]>([])
   const [selected, setSelected] = useState<string>("")
@@ -160,7 +183,7 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
   const jobsRef = useRef(jobs)
   optionsRef.current = options
   jobsRef.current = jobs
-  const detectKey = detectKeys.map((key) => JSON.stringify(options[key] ?? null)).join("|")
+  const detectKey = detectionKey(options)
   const inputRef = useRef<HTMLInputElement>(null)
   const coverRef = useRef<HTMLInputElement>(null)
   const fontRef = useRef<HTMLInputElement>(null)
@@ -183,7 +206,9 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
   }
 
   async function probe(job: Job, encoding = job.encoding) {
-    update(job.id, { status: "probing", error: undefined, encoding, tocEdits: {} })
+    const probeToken = Symbol()
+    const probeKey = detectionKey(optionsRef.current)
+    update(job.id, { status: "probing", error: undefined, encoding, probeToken, probeKey })
     try {
       const result = await callTool<ProbeResult>("txt2epub", "probe", {
         name: job.name,
@@ -192,15 +217,18 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
         encoding,
         options: optionsRef.current,
       })
-      update(job.id, (cur) => ({
+      update(job.id, (cur) => cur.probeToken !== probeToken ? cur : ({
         ...cur,
         status: "ready",
+        tocEdits: (cur.probe?.sourceKey ?? cur.savedKey) === result.sourceKey ? cur.tocEdits : {},
+        droppedEdits: !!Object.keys(cur.tocEdits).length && (cur.probe?.sourceKey ?? cur.savedKey) !== result.sourceKey,
+        savedKey: result.sourceKey,
         probe: result,
         encoding,
         title: cur.titleTouched ? cur.title : result.title,
         author: cur.authorTouched ? cur.author : result.author,
         publisher: cur.publisher || result.publisher || "",
-        language: result.language || cur.language,
+        language: cur.probe || cur.savedKey ? cur.language : result.language || cur.language,
         published: cur.published || result.published || "",
         identifier: cur.identifier || result.identifier || "",
         intro: cur.intro || result.intro || "",
@@ -209,11 +237,12 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
           cur.cover || !result.coverBase64
             ? cur.cover
             : { name: result.coverName || "cover.jpg", dataBase64: result.coverBase64 },
-        coverMode: cur.cover || !result.coverBase64 ? cur.coverMode : "file",
+        coverMode: cur.coverMode !== "auto" || cur.cover || !result.coverBase64 ? cur.coverMode : "file",
         error: undefined,
       }))
     } catch (err) {
-      update(job.id, { status: "error", error: errorMessage(err) })
+      update(job.id, (cur) => cur.probeToken !== probeToken ? cur :
+        { ...cur, status: "error", error: errorMessage(err) })
     }
   }
 
@@ -299,16 +328,42 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
   useEffect(() => {
     const timer = window.setTimeout(() => {
       for (const job of jobsRef.current) {
-        if (job.path || job.dataBase64) void probe(job, job.encoding)
+        if (job.probeKey !== detectKey && (job.path || job.dataBase64)) void probe(job, job.encoding)
       }
     }, 350)
     return () => window.clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [detectKey])
+  }, [detectKey,restored])
 
+  useEffect(()=>{
+    let current=true
+    restoreDraft<Draft>().then(d=>{
+      if (!current) return
+      if (d) {
+        if (!Array.isArray(d.jobs)) throw new Error("无法读取草稿")
+        setOptions(prev=>({...prev,...d.options}))
+        setFont(d.font); setCover(d.cover); setSelected(d.selected); setTemplates(d.templates??[])
+        setJobs(d.jobs.map(j=>({...j,status:"probing",probeKey:undefined})))
+      }
+      setSaveEnabled(true)
+      setRestored(true)
+    }).catch(e=>{if(current){setRestored(true);setBanner(errorMessage(e)+"，已停用本次自动保存")}})
+    return ()=>{current=false}
+  },[])
+  useEffect(()=>{
+    if(!saveEnabled)return
+    const draft:Draft={selected,options,font,cover,templates,jobs:jobs.map(j=>({...j,
+      probe:undefined,probeToken:undefined,error:undefined,probeKey:undefined,
+      cover:j.cover?.dataBase64===j.probe?.coverBase64&&!j.cover?.path?undefined:j.cover,
+    }))}
+    void saveDraft(draft).catch(e=>setBanner("草稿未保存 · "+errorMessage(e)))
+  },[jobs,selected,options,font,cover,templates,saveEnabled])
   const selectedJob = jobs.find((job) => job.id === selected) ?? jobs[0]
-  const readyCount = jobs.filter((job) => job.probe).length
-  const chapterTotal = jobs.reduce((sum, job) => sum + (job.probe?.chapterCount ?? 0), 0)
+  const counts = selectedJob ? stats(selectedJob) : null
+  const ready = (job: Job) => job.status === "ready" && job.probeKey === detectKey && !!job.probe
+  const pending = jobs.some((job) => job.status === "probing" || job.probeKey !== detectKey)
+  const readyCount = jobs.filter(ready).length
+  const chapterTotal = jobs.reduce((sum, job) => sum + (stats(job).chapters), 0)
 
   const summary = useMemo(() => {
     if (jobs.length === 0) return "暂无文件"
@@ -357,8 +412,8 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
   }
 
   async function convertAll() {
-    const list = jobsRef.current.filter((job) => job.probe)
-    if (list.length === 0) {
+    const list = jobsRef.current.filter(ready)
+    if (pending || list.length === 0) {
       setBanner("先等章节识别完成")
       return
     }
@@ -393,6 +448,7 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
         fontName: font?.name || "",
         outputDir,
         outputFormat,
+        sourceKey:current.probe?.sourceKey,
         tocEdits: Object.values(current.tocEdits),
         returnBytes: !isDesktop(),
         options: optionsRef.current,
@@ -408,6 +464,7 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
     setBusy(false)
   }
 
+  if(!restored)return <p className="p-6 text-sm text-muted">正在恢复工作区…</p>
   return (
     <div className="flex min-h-full flex-col">
       <div className="flex-1 space-y-4 p-4 md:p-6">
@@ -564,7 +621,7 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
                             </button>
                           ) : null}
                           <span className="text-[11px] text-muted">
-                            {job.probe ? `${labelEncoding(job.probe.encoding)} · ${job.probe.chapterCount} 章` : ""}
+                            {job.probe ? `${labelEncoding(job.probe.encoding)} · ${stats(job).chapters} 章` : ""}
                           </span>
                           <button
                             type="button"
@@ -580,6 +637,7 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
                         </div>
 
                         {job.error ? <p className="mt-2 text-xs text-danger">{job.error}</p> : null}
+                        {job.droppedEdits && <p className="mt-2 text-xs text-warn">原文或目录已变化，旧微调未套用，请重新核对。</p>}
                         {job.probe?.warning ? <p className="mt-2 text-[11px] text-warn">{job.probe.warning}</p> : null}
                         {job.status === "done" ? (
                           <p className="mt-2 break-all text-xs leading-5 text-ink">
@@ -616,17 +674,31 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
               onGenerate={() => selectedJob && update(selectedJob.id, { cover: undefined, coverMode: "generate" })}
             />
 
-            {selectedJob?.probe ? (
+            {selectedJob?.probe && selectedJob.status!=="error" ? (
+              <>
+              <div className={ready(selectedJob)?"":"pointer-events-none opacity-60"}>
               <ChapterPreview
+                onRead={(index)=>{
+                  setReading({id:selectedJob.id,index})
+                  requestAnimationFrame(()=>document.querySelector('[aria-label="正文预览"]')?.scrollIntoView({block:"start"}))
+                }}
                 key={selectedJob.id}
                 entries={selectedJob.probe.entries}
-                volumeCount={selectedJob.probe.volumeCount}
-                chapterCount={selectedJob.probe.chapterCount}
-                runeCount={selectedJob.probe.runeCount}
+                volumeCount={counts?.volumes??0}
+                chapterCount={counts?.chapters??0}
+                runeCount={counts?.runes??0}
                 edits={selectedJob.tocEdits}
                 onEdit={editSelectedToc}
                 onResetEdits={() => update(selectedJob.id, { tocEdits: {} })}
               />
+              </div>
+              <div className="flex flex-wrap items-center gap-2 px-1 text-xs text-muted">
+                <span>{selectedJob.probe.native?"按原书目录":"按文本分章"} · 清理改动 {selectedJob.probe.changes} 段</span>
+                {selectedJob.probe.native?null:<span>文本分章仅保留纯文本</span>}
+              </div>
+              {reading?.id===selectedJob.id && <Reading job={selectedJob} options={options} change={change}
+                index={reading.index} select={index=>setReading({id:selectedJob.id,index})} close={()=>setReading(undefined)} detectKey={selectedJob.probe.sourceKey}/>}
+              </>
             ) : (
               <div className="rounded-xl border border-line bg-white p-4 shadow-card">
                 <h2 className="text-sm font-semibold text-ink">目录预览与微调</h2>
@@ -693,8 +765,22 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
                 </div>
               </div>
 
+              <Styles options={options} change={change}/>
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                <input className="w-36 rounded-md border border-line px-2 py-1" placeholder="模板名称" maxLength={32} value={templateName} onChange={e=>setTemplateName(e.target.value)}/>
+                <button type="button" className="rounded-md border border-line px-2 py-1 disabled:opacity-50" disabled={!templateName.trim()} onClick={()=>{
+                  const name=templateName.trim()
+                  setTemplates(prev=>[...prev.filter(t=>t.name!==name),{name,options}])
+                  setTemplateName("")
+                }}>{templates.some(t=>t.name===templateName.trim())?"更新同名模板":"保存整套设置"}</button>
+                {templates.map(t=><span className="inline-flex rounded-md border border-line bg-paper" key={t.name}>
+                  <button type="button" className="px-2 py-1" onClick={()=>change(t.options)}>{t.name}</button>
+                  <button aria-label={"删除模板 "+t.name} className="px-2 hover:text-danger" onClick={()=>setTemplates(prev=>prev.filter(v=>v!==t))}>×</button>
+                </span>)}
+              </div>
+              <Cleaning options={options} change={change}/>
               <SchemaForm
-                fields={quickFields}
+                fields={quickFields.filter((field) => field.key !== "paragraphEm" || options.paragraphMode === "custom")}
                 values={options}
                 onChange={(key, value) => setOptions((prev) => ({ ...prev, [key]: value }))}
               />
@@ -717,7 +803,9 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
                     </Button>
                   </div>
                   <p className="text-[11px] leading-5 text-muted">
-                    默认样式对齐 Calibre：行距与页边距交由阅读器原生调节（填 0 不写死），段距 1em、首行缩进 2em，不锁死 px 字号，也不加 !important。
+                    {font&&<button className="mr-2 underline" onClick={()=>setFont(null)}>移除字体</button>}
+                    {cover&&<button className="mr-2 underline" onClick={()=>setCover(null)}>移除统一封面</button>}
+                    正文默认首行缩进 2em，最小行高 120%。段间距和页边距默认由阅读器调节。
                   </p>
                 </div>
               ) : null}
@@ -778,7 +866,7 @@ export function Txt2EpubPanel({ meta }: { meta: ToolMeta }) {
           <span className="hidden font-mono text-xs text-muted sm:inline">
             目标：{outputFormat === "both" ? "EPUB + AZW3" : outputFormat.toUpperCase()}
           </span>
-          <Button type="button" size="lg" disabled={busy || readyCount === 0} onClick={() => void convertAll()}>
+          <Button type="button" size="lg" disabled={busy || pending || readyCount === 0} onClick={() => void convertAll()}>
             {busy ? "正在提交…" : `开始转换${readyCount > 1 ? ` (${readyCount})` : ""}`}
           </Button>
         </div>
@@ -1085,7 +1173,7 @@ function coverPreview(job: Job, globalCover: Attachment | null) {
 function Status({ job }: { job: Job }) {
   if (job.status === "done") return <Check className="h-4 w-4 text-emerald-600" />
   if (job.status === "error") return <AlertCircle className="h-4 w-4 text-danger" />
-  const text = job.status === "probing" ? "识别中…" : job.status === "converting" ? "转换中" : job.probe ? `${job.probe.chapterCount} 章` : ""
+  const text = job.status === "probing" ? "识别中…" : job.status === "converting" ? "转换中" : job.probe ? `${stats(job).chapters} 章` : ""
   return <span className="shrink-0 font-mono text-[11px] text-muted">{text}</span>
 }
 

@@ -23,8 +23,19 @@ func guessTitle(filename, text string) string {
 			return clip(t, 80)
 		}
 	}
-	if inner := bracketTitle(head); inner != "" {
-		return inner
+	// Only a standalone title line is metadata. A novel can mention
+	// other books in its opening paragraph.
+	for _, line := range strings.Split(head, "\n") {
+		line = trim(line)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "《") && strings.HasSuffix(line, "》") && strings.Count(line, "《") == 1 {
+			if t := bracketTitle(line); t != "" {
+				return t
+			}
+		}
+		break
 	}
 	base = reAuthorInFile.ReplaceAllString(base, "")
 	base = strings.Trim(trim(base), "-_—")
@@ -188,6 +199,10 @@ var languageCode = regexp.MustCompile(`^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$`)
 
 func normalizePublished(s string) (string, error) {
 	s = trim(s)
+	// EPUB metadata can include a time and zone. Keep its local calendar date.
+	if stamp, err := time.Parse(time.RFC3339, s); err == nil {
+		return stamp.Format("2006-01-02"), nil
+	}
 	if s == "" {
 		return "", nil
 	}
